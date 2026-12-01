@@ -1129,16 +1129,167 @@ function getCachedHeightVisibility(visionSource, target) {
 	return visible;
 }
 
+function getFogIlluminationState() {
+	const { darknessLevel, globalLightSource } = canvas.environment ?? {};
+	const lights = new Map();
+	for (const [id, source] of canvas.effects?.lightSources?.entries() ?? []) {
+		if (source !== globalLightSource && source.hasActiveLayer && !source.isPreview) lights.set(id, source.shape);
+	}
+	if (!globalLightSource?.active) return { darknessLevel, lights, regions: [] };
+	const { min, max } = globalLightSource.data.darkness;
+	const meshes = canvas.visibility?.vision?.light?.global?.meshes?.children;
+	if (!meshes) return { darknessLevel, lights };
+	const regions = [];
+	for (const mesh of meshes) {
+		if (!mesh.visible || !mesh.renderable) continue;
+		const tree = mesh.region?.animationState?.polygonTree;
+		const elevation = mesh.region?.document?.elevation;
+		if (!tree || !elevation || !mesh.shader) return { darknessLevel, lights };
+		const level = mesh.shader.darknessLevel;
+		const { bottom, top, topInclusive } = elevation;
+		// The mesh order determines how brightening and erasing regions combine.
+		regions.push({ name: mesh.name, tree, bottom, top, topInclusive, illuminated: level >= min && level <= max });
+	}
+	return { darknessLevel, lights, regions, global: { min, max, shape: globalLightSource.shape } };
+}
+
+function sameFogLightShape(a, b) {
+	if (a === b) return true;
+	const ap = a?.points ?? a;
+	const bp = b?.points ?? b;
+	return Array.isArray(ap) && Array.isArray(bp) && ap.length === bp.length && ap.every((point, index) => point === bp[index]);
+}
+
+function fogBoundsOverlap(a, b) {
+	return !a || !b || (a.left <= b.right && b.left <= a.right && a.top <= b.bottom && b.top <= a.bottom);
+}
+
+function hasSameFogGlobalIllumination(previous, current, bounds) {
+	if (previous.darknessLevel !== current.darknessLevel || !previous.regions || !current.regions) return false;
+	const beforeGlobal = previous.global;
+	const afterGlobal = current.global;
+	if (beforeGlobal?.min !== afterGlobal?.min || beforeGlobal?.max !== afterGlobal?.max
+		|| !sameFogLightShape(beforeGlobal?.shape, afterGlobal?.shape)) return false;
+	if (!previous.regions.length && !current.regions.length) return true;
+	const overlapsMask = ({ tree }) => fogBoundsOverlap(tree.bounds, bounds);
+	const beforeRegions = previous.regions.filter(overlapsMask);
+	const afterRegions = current.regions.filter(overlapsMask);
+	return beforeRegions.length === afterRegions.length && beforeRegions.every((before, index) => {
+		const after = afterRegions[index];
+		return before.name === after.name && before.tree === after.tree && before.illuminated === after.illuminated
+			&& before.bottom === after.bottom && before.top === after.top && before.topInclusive === after.topInclusive;
+	});
+}
+
+function getFogLightPath(shape) {
+	if (Array.isArray(shape)) shape = new PIXI.Polygon(shape);
+	const path = shape?.toClipperPoints?.({ scalingFactor: CONST.CLIPPER_SCALING_FACTOR });
+	if (path?.length && !ClipperLib.Clipper.Orientation(path)) path.reverse();
+	return path;
+}
+
+function clipFogLightPaths(subject, clip, operation) {
+	const { Clipper, PolyTree, PolyType, PolyFillType } = ClipperLib;
+	const clipper = new Clipper();
+	const result = new PolyTree();
+	clipper.AddPaths(subject, PolyType.ptSubject, true);
+	clipper.AddPaths(clip, PolyType.ptClip, true);
+	clipper.Execute(operation, result, PolyFillType.pftNonZero, PolyFillType.pftNonZero);
+	return result;
+}
+
+function drawQueuedFogLight(graphics, mask, previous, current) {
+	const bounds = mask.bounds ?? mask.getBounds();
+	const overlaps = shape => fogBoundsOverlap(shape?.bounds ?? shape?.getBounds?.(), bounds);
+	let retainGlobal = hasSameFogGlobalIllumination(previous, current, bounds);
+	const addedLights = [];
+	if (retainGlobal) {
+		for (const [id, shape] of current.lights) {
+			if (sameFogLightShape(previous.lights.get(id), shape) || !overlaps(shape)) continue;
+			const path = getFogLightPath(shape);
+			if (path) addedLights.push(path);
+			else retainGlobal = false;
+		}
+		if (retainGlobal && !addedLights.length) return graphics.drawShape(mask);
+	}
+	const previouslyLit = [];
+	for (const shape of previous.lights.values()) {
+		if (!overlaps(shape)) continue;
+		const path = getFogLightPath(shape);
+		if (path) previouslyLit.push(path);
+	}
+	const global = previous.global;
+	// A darkening mesh can erase global light based on elevation. Only count the base polygon where that cannot happen.
+	if (global && previous.darknessLevel >= global.min && previous.darknessLevel <= global.max
+		&& previous.regions.every(region => region.illuminated || !fogBoundsOverlap(region.tree.bounds, bounds))) {
+		const path = getFogLightPath(global.shape);
+		if (path) previouslyLit.push(path);
+	}
+	const { ctDifference, ctIntersection } = ClipperLib.ClipType;
+	const maskPath = [getFogLightPath(mask)];
+	let replay;
+	if (retainGlobal) {
+		// Keep stable illumination, excluding areas that could only be lit by a new light footprint.
+		const newlyLit = clipFogLightPaths(addedLights, previouslyLit, ctDifference);
+		const excluded = ClipperLib.Clipper.PolyTreeToPaths(newlyLit);
+		if (!excluded.length) return graphics.drawShape(mask);
+		replay = clipFogLightPaths(maskPath, excluded, ctDifference);
+	} else {
+		// Foundry applies the current light mask during commit. Limit replay to known checkpoint illumination.
+		if (!previouslyLit.length) return;
+		replay = clipFogLightPaths(maskPath, previouslyLit, ctIntersection);
+	}
+	foundry.data.PolygonTree.fromClipperPolyTree(replay).drawShape(graphics);
+}
+
 export function registerHeightAwareVisibilityHooks() {
 	let keyboardVisionTimer;
 	let reuseSampledVisionOnInitialize = false;
+	let lightingDarkness;
 	const queuedKeyboardSteps = new Set();
 	const pendingFogSamples = [];
 	const queueFogEnabled = () => globalThis[MODULE_ID]?.fogFixQueue === true
 		&& game.settings.get(MODULE_ID, 'visibilityCalculationMode') === 'sampled'
 		&& game.settings.get('core', 'visionAnimation');
-	const clearPendingFogSamples = () => {
-		for (const { sources } of pendingFogSamples.splice(0)) for (const source of sources) source.destroy();
+	const clearPendingFogSamples = (token) => {
+		for (let index = pendingFogSamples.length - 1; index >= 0; index--) {
+			const sample = pendingFogSamples[index];
+			if (token && sample.token !== token) continue;
+			pendingFogSamples.splice(index, 1);
+			for (const source of sample.sources) source.destroy();
+		}
+	};
+	const getDarknessEdgeSignature = () => {
+		const edges = [];
+		for (const source of canvas.effects?.darknessSources?.values() ?? []) {
+			for (const { a, b, direction, sight, light, priority } of source.edges) {
+				edges.push(`${a.x},${a.y},${b.x},${b.y},${direction},${sight},${light},${priority}`);
+			}
+		}
+		return edges.sort().join('|');
+	};
+	const captureCompletedFogStep = (token, step) => {
+		if (!step?.waypoint || step.captured) return false;
+		const { x, y, elevation, level } = step.waypoint;
+		const document = token.document;
+		if (document.x !== x || document.y !== y || document.elevation !== elevation || document.level !== level) return false;
+		step.captured = true;
+		queuedKeyboardSteps.delete(step);
+		const vision = token.vision;
+		if (queueFogEnabled() && canvas.fog.fogExploration && vision?.active && vision.hasActiveLayer
+			&& !vision.isBlinded && !vision.isPreview) {
+			// Foundry has applied the completed pose and has yet to advance the chain.
+			const sources = createSampledVisionSources(token, 'waves.queue');
+			if (sources.length) {
+				pendingFogSamples.push({
+					token, vision, sources,
+					darknessEdges: getDarknessEdgeSignature(),
+					illumination: sources.some(source => source.lightRadius > 0) ? getFogIlluminationState() : null,
+				});
+				canvas.perception.update({ refreshVision: true });
+			}
+		}
+		return true;
 	};
 	const cancelKeyboardVisionRefresh = () => {
 		clearTimeout(keyboardVisionTimer);
@@ -1178,7 +1329,10 @@ export function registerHeightAwareVisibilityHooks() {
 		refreshWallHeightOverlay();
 	});
 	Hooks.on('initializeLightSources', () => {
-		clearPendingFogSamples();
+		const darkness = canvas.environment?.darknessLevel;
+		// Moving priority lights also request initialization. Keep the completed poses in that batch.
+		if (darkness !== lightingDarkness) clearPendingFogSamples();
+		lightingDarkness = darkness;
 		heightIlluminationCache = new Map();
 		reuseSampledVisionOnInitialize = false;
 	});
@@ -1187,6 +1341,7 @@ export function registerHeightAwareVisibilityHooks() {
 	});
 	Hooks.on('applyTokenStatusEffect', refreshSightSurfaces);
 	Hooks.on('canvasReady', () => {
+		lightingDarkness = canvas.environment?.darknessLevel;
 		invalidateHeightVisibilityCache();
 		refreshWallHeightOverlay();
 	});
@@ -1225,8 +1380,15 @@ export function registerHeightAwareVisibilityHooks() {
 		refreshSightSurfaces();
 	});
 	for (const hook of ['createAmbientLight', 'updateAmbientLight', 'deleteAmbientLight', 'updateScene']) Hooks.on(hook, refreshSightSurfaces);
-	Hooks.on('updateToken', (document) => {
-		if (!document.object) refreshSightSurfaces();
+	Hooks.on('updateToken', (document, changed) => {
+		if (!document.object) return refreshSightSurfaces();
+		if (!pendingFogSamples.length) return;
+		if ('light' in changed) clearPendingFogSamples();
+		else if ('hidden' in changed) {
+			// An emitter can affect other tokens' samples. Otherwise only its own samples are affected.
+			const { dim, bright } = document.light;
+			clearPendingFogSamples(dim || bright ? undefined : document.object);
+		}
 	});
 
 	Hooks.on('updateCombat', (combat, change) => {
@@ -1254,15 +1416,18 @@ export function registerHeightAwareVisibilityHooks() {
 				cancelKeyboardVisionRefresh();
 				reuseSampledVisionOnInitialize = false;
 				clearWallHeightOverlay();
+				// A zero-duration movement can reach its waypoint inside the wrapped update.
+				if (keyboard && options.animate !== false && queueFogEnabled()) {
+					movementUpdate.waypoint = move.passed?.waypoints.at(-1);
+				}
 				movingTokens.set(this, movementUpdate);
 			} else invalidateHeightVisibilityCache();
 			const result = profile('Token._onUpdate', () => wrapped(changed, options, userId));
 			if (movement) {
 				const animation = this.movementAnimationPromise;
-				if (keyboard && animation && options.animate !== false && queueFogEnabled()) {
-					movementUpdate.waypoint = move.passed?.waypoints.at(-1);
+				if (animation && movementUpdate.waypoint) {
 					movementUpdate.animation = animation;
-					if (previousUpdate?.waypoint && move.animation?.started === previousUpdate.animation) {
+					if (previousUpdate?.animation && !previousUpdate.captured && move.animation?.started === previousUpdate.animation) {
 						queuedKeyboardSteps.add(previousUpdate);
 					}
 				}
@@ -1292,25 +1457,15 @@ export function registerHeightAwareVisibilityHooks() {
 		'foundry.canvas.placeables.Token.prototype._onAnimationUpdate',
 		function (wrapped, changed, context) {
 			const result = wrapped(changed, context);
-			if (!queuedKeyboardSteps.size || context.name !== this.movementAnimationName || context.time < context.duration) return result;
+			if (globalThis[MODULE_ID]?.fogFixQueue !== true) return result;
+			if (context.name !== this.movementAnimationName || context.time < context.duration) return result;
+			const overlappingStep = movingTokens.size > 1 ? movingTokens.get(this) : undefined;
+			if (!queuedKeyboardSteps.size && !overlappingStep?.waypoint) return result;
 			for (const step of queuedKeyboardSteps) {
-				if (step.token !== this) continue;
-				const { x, y, elevation, level } = step.waypoint;
-				const document = this.document;
-				if (document.x !== x || document.y !== y || document.elevation !== elevation || document.level !== level) continue;
-				queuedKeyboardSteps.delete(step);
-				const vision = this.vision;
-				if (queueFogEnabled() && canvas.fog.fogExploration && vision?.active && vision.hasActiveLayer
-					&& !vision.isBlinded && !vision.isPreview) {
-					// Foundry has applied the completed pose and has yet to advance the chain.
-					const sources = createSampledVisionSources(this, 'waves.queue');
-					if (sources.length) {
-						pendingFogSamples.push({ token: this, vision, sources });
-						canvas.perception.update({ refreshVision: true });
-					}
-				}
-				break;
+				if (step.token === this && captureCompletedFogStep(this, step)) return result;
 			}
+			// The ordinary step refresh skips sampled masks while another token is still moving.
+			captureCompletedFogStep(this, overlappingStep);
 			return result;
 		},
 		'WRAPPER',
@@ -1325,18 +1480,30 @@ export function registerHeightAwareVisibilityHooks() {
 				clearPendingFogSamples();
 				return wrapped(...args);
 			}
+			// A priority light can change darkness edges without changing the scene darkness level.
+			const darknessEdges = getDarknessEdgeSignature();
+			const validSamples = pendingFogSamples.filter(sample => sample.darknessEdges === darknessEdges);
+			if (!validSamples.length) {
+				clearPendingFogSamples();
+				return wrapped(...args);
+			}
+			const illumination = validSamples.some(sample => sample.illumination) ? getFogIlluminationState() : null;
 			const sight = new PIXI.LegacyGraphics();
 			const light = new PIXI.LegacyGraphics();
 			try {
 				sight.blendMode = PIXI.BLEND_MODES.MAX_COLOR;
 				sight.beginFill(0xFF0000);
 				light.beginFill(0xFF0000);
-				for (const { token, vision, sources } of pendingFogSamples) {
+				for (const sample of validSamples) {
+					const { token, vision, sources } = sample;
 					if (token.destroyed || token.vision !== vision || !vision.active || !vision.hasActiveLayer
 						|| vision.isBlinded || vision.isPreview) continue;
+					// Only the light-perception mask is composited with current illumination.
 					for (const source of sources) {
 						if (source.radius > 0) sight.drawShape(source.shape);
-						if (source.lightRadius > 0) light.drawShape(source.light);
+						if (source.lightRadius > 0) {
+							drawQueuedFogLight(light, source.light, sample.illumination, illumination);
+						}
 					}
 				}
 				sight.endFill();
