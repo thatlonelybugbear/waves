@@ -3,6 +3,7 @@
 * Reduce stutter when holding WASD to move a token, especially at higher animation speeds.
 * Restore dashed wall height guides after canceling a token drag.
 * **Experimental fog exploration.** With Sampled vision and Foundry's Animated Token Vision enabled, run `waves.fogFix = true` in the browser console to try recording fog after each WASD step. Run `waves.fogFixQueue = true` to try recording glimpses when steps overlap or another token is moving. Both options are off by default and apply only to your client until you reload. They may add stutter at higher animation speeds and can still miss brief glimpses. The queue may also mark dark areas as explored even if your token never saw them. Those areas can stay revealed in explored fog after you turn the queue off.
+* Updated pt_BR translation by [Kharmans](<https://github.com/Kharmans>) 🤗
 
 ## 14.370.1.1
 * Cap cover from intervening creatures at Half Cover in D&D5e, while preserving stronger cover from walls and surfaces.
