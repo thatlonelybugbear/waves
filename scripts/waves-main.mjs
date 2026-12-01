@@ -82,8 +82,8 @@ Hooks.once('ready', () => {
 	if (game.system?.id === 'dnd5e') registerDnd5eVisibilityAdapter();
 	game.modules.get(MODULE_ID).api = {
 		MODULE_ID,
-		fogFix: true,
-		fogFixQueue: true,
+		fogFix: false,
+		fogFixQueue: false,
 		getVisionOrigins,
 		getIssueReportData,
 		getWallHeightBounds,
