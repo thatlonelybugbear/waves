@@ -890,8 +890,8 @@ let movementVisibilityCache = new Map();
 let collisionCache = new Map();
 let sampledVisionSources = new Map();
 const sourceAnchorHistory = new Map();
-const movementGenerations = new WeakMap();
-const movingTokens = new Set();
+const movingTokens = new Map();
+const KEYBOARD_VISION_IDLE_MS = 200;
 
 function isTokenMovementInProgress() {
 	if (movingTokens.size) return true;
@@ -1086,23 +1086,25 @@ function hasMatchingSurfaceFootprint(point, reference, level) {
 	}
 	return true;
 }
+function createSampledVisionSources(token, suffix = 'waves') {
+	const data = token._getVisionSourceData();
+	const coreOrigin = token.document.getVisionOrigin();
+	return getVisionOrigins(token, { includePeeking: false })
+		.filter((origin) => hasMatchingSurfaceFootprint(origin, coreOrigin, token.document.level))
+		.filter((origin) => !(origin.x.almostEqual(coreOrigin.x) && origin.y.almostEqual(coreOrigin.y) && origin.elevation.almostEqual(coreOrigin.elevation)))
+		.map((origin, index) => {
+			const source = new CONFIG.Canvas.visionSourceClass({ sourceId: `${token.sourceId}.${suffix}.${index}`, object: token });
+			source.initialize({ ...data, x: origin.x, y: origin.y, elevation: origin.elevation, level: origin.level ?? data.level });
+			return source;
+		});
+}
+
 function getSampledVisionSources(visionSource) {
 	const token = visionSource.object;
 	if (!token?.document || isTokenMovementInProgress()) return [];
 	const key = token.document.uuid;
-	if (sampledVisionSources.has(key)) return sampledVisionSources.get(key);
-	const data = token._getVisionSourceData();
-	const coreOrigin = token.document.getVisionOrigin();
-	const sources = getVisionOrigins(token, { includePeeking: false })
-		.filter((origin) => hasMatchingSurfaceFootprint(origin, coreOrigin, token.document.level))
-		.filter((origin) => !(origin.x.almostEqual(coreOrigin.x) && origin.y.almostEqual(coreOrigin.y) && origin.elevation.almostEqual(coreOrigin.elevation)))
-		.map((origin, index) => {
-			const source = new CONFIG.Canvas.visionSourceClass({ sourceId: `${token.sourceId}.waves.${index}`, object: token });
-			source.initialize({ ...data, x: origin.x, y: origin.y, elevation: origin.elevation, level: origin.level ?? data.level });
-			return source;
-		});
-	sampledVisionSources.set(key, sources);
-	return sources;
+	if (!sampledVisionSources.has(key)) sampledVisionSources.set(key, createSampledVisionSources(token));
+	return sampledVisionSources.get(key);
 }
 
 function drawSampledVision(visibility) {
@@ -1128,17 +1130,42 @@ function getCachedHeightVisibility(visionSource, target) {
 }
 
 export function registerHeightAwareVisibilityHooks() {
-	const invalidateHeightVisibilityCache = () => {
+	let keyboardVisionTimer;
+	let reuseSampledVisionOnInitialize = false;
+	const queuedKeyboardSteps = new Set();
+	const pendingFogSamples = [];
+	const queueFogEnabled = () => globalThis[MODULE_ID]?.fogFixQueue === true
+		&& game.settings.get(MODULE_ID, 'visibilityCalculationMode') === 'sampled'
+		&& game.settings.get('core', 'visionAnimation');
+	const clearPendingFogSamples = () => {
+		for (const { sources } of pendingFogSamples.splice(0)) for (const source of sources) source.destroy();
+	};
+	const cancelKeyboardVisionRefresh = () => {
+		clearTimeout(keyboardVisionTimer);
+		keyboardVisionTimer = undefined;
+	};
+	const invalidateHeightVisibilityCache = ({ reuseSampledVision = false } = {}) => {
+		reuseSampledVisionOnInitialize = false;
 		heightVisibilityCache = new Map();
 		heightIlluminationCache = new Map();
 		movementVisibilityCache = new Map();
 		collisionCache = new Map();
+		if (reuseSampledVision) return;
 		for (const sources of sampledVisionSources.values()) for (const source of sources) source.destroy();
 		sampledVisionSources = new Map();
 	};
 	const refreshSightSurfaces = () => {
+		clearPendingFogSamples();
 		invalidateHeightVisibilityCache();
 		if (canvas.ready) canvas.perception.update({ initializeVision: true, refreshVision: true });
+	};
+	const finishMovementVision = (keyboard = false) => {
+		cancelKeyboardVisionRefresh();
+		if (!canvas.ready || movingTokens.size) return;
+		wallHeightOverlayRefreshPending = true;
+		// Step completion already invalidated the samples. Reuse any that Foundry's refresh rebuilt.
+		reuseSampledVisionOnInitialize = keyboard;
+		canvas.perception.update({ initializeVision: true, refreshVision: true });
 	};
 	Hooks.on('updateSetting', (setting) => {
 		if (setting.key.startsWith(`${MODULE_ID}.`)) refreshSightSurfaces();
@@ -1146,18 +1173,28 @@ export function registerHeightAwareVisibilityHooks() {
 	const hasSightSurface = (region) => region.behaviors.some((behavior) => behavior.type === 'defineSurface' && (behavior.system.sight || behavior.system.light));
 	Hooks.on('visibilityRefresh', (visibility) => {
 		drawSampledVision(visibility);
-		if (!wallHeightOverlayRefreshPending) return;
+		if (!wallHeightOverlayRefreshPending || isTokenMovementInProgress()) return;
 		wallHeightOverlayRefreshPending = false;
 		refreshWallHeightOverlay();
 	});
-	Hooks.on('initializeLightSources', () => { heightIlluminationCache = new Map(); });
-	Hooks.on('initializeVisionSources', invalidateHeightVisibilityCache);
+	Hooks.on('initializeLightSources', () => {
+		clearPendingFogSamples();
+		heightIlluminationCache = new Map();
+		reuseSampledVisionOnInitialize = false;
+	});
+	Hooks.on('initializeVisionSources', () => {
+		invalidateHeightVisibilityCache({ reuseSampledVision: reuseSampledVisionOnInitialize });
+	});
 	Hooks.on('applyTokenStatusEffect', refreshSightSurfaces);
 	Hooks.on('canvasReady', () => {
 		invalidateHeightVisibilityCache();
 		refreshWallHeightOverlay();
 	});
 	Hooks.on('canvasTearDown', () => {
+		queuedKeyboardSteps.clear();
+		clearPendingFogSamples();
+		cancelKeyboardVisionRefresh();
+		wallHeightOverlayRefreshPending = false;
 		clearTileLightMeshes();
 		invalidateHeightVisibilityCache();
 		sourceAnchorHistory.clear();
@@ -1166,6 +1203,7 @@ export function registerHeightAwareVisibilityHooks() {
 	});
 	Hooks.on('controlToken', refreshWallHeightOverlay);
 	Hooks.on('updateWall', () => {
+		clearPendingFogSamples();
 		invalidateHeightVisibilityCache();
 		refreshWallHeightOverlay();
 	});
@@ -1207,27 +1245,113 @@ export function registerHeightAwareVisibilityHooks() {
 			const moved = ['x', 'y'].some((field) => foundry.utils.hasProperty(changed, field));
 			const previousOrigin = moved ? { x: this.center.x, y: this.center.y } : null;
 			const movement = moved || ['elevation', 'rotation', 'width', 'height', 'depth', 'level'].some((field) => foundry.utils.hasProperty(changed, field));
+			const move = options._movement?.[this.id];
+			const keyboard = move?.method === 'keyboard';
+			const previousUpdate = movingTokens.get(this);
 			if (moved) sourceAnchorHistory.set(this.document.uuid, previousOrigin);
-			const generation = movement ? (movementGenerations.get(this) ?? 0) + 1 : 0;
+			const movementUpdate = movement ? { token: this } : null;
 			if (movement) {
+				cancelKeyboardVisionRefresh();
+				reuseSampledVisionOnInitialize = false;
 				clearWallHeightOverlay();
-				movementGenerations.set(this, generation);
-				movingTokens.add(this);
+				movingTokens.set(this, movementUpdate);
 			} else invalidateHeightVisibilityCache();
 			const result = profile('Token._onUpdate', () => wrapped(changed, options, userId));
 			if (movement) {
-				Promise.resolve(this.movementAnimationPromise).finally(() => {
-					if (movementGenerations.get(this) !== generation) return;
-					movementGenerations.delete(this);
+				const animation = this.movementAnimationPromise;
+				if (keyboard && animation && options.animate !== false && queueFogEnabled()) {
+					movementUpdate.waypoint = move.passed?.waypoints.at(-1);
+					movementUpdate.animation = animation;
+					if (previousUpdate?.waypoint && move.animation?.started === previousUpdate.animation) {
+						queuedKeyboardSteps.add(previousUpdate);
+					}
+				}
+				const completeMovement = () => {
+					queuedKeyboardSteps.delete(movementUpdate);
+					if (movingTokens.get(this) !== movementUpdate) return;
 					movingTokens.delete(this);
 					invalidateHeightVisibilityCache();
-					if (!movingTokens.size) {
-						wallHeightOverlayRefreshPending = true;
-						canvas.perception.update({ initializeVision: true, refreshVision: true });
+					if (movingTokens.size || !canvas.ready) return;
+					if (!keyboard) return finishMovementVision();
+					// Core may refresh on the final animation frame while Waves still skips sampled masks.
+					if (globalThis[MODULE_ID]?.fogFix === true
+						&& game.settings.get(MODULE_ID, 'visibilityCalculationMode') === 'sampled'
+						&& game.settings.get('core', 'visionAnimation')) {
+						canvas.perception.update({ refreshVision: true });
 					}
-				});
+					keyboardVisionTimer = setTimeout(() => finishMovementVision(true), KEYBOARD_VISION_IDLE_MS);
+				};
+				Promise.resolve(animation).then(completeMovement, completeMovement);
 			}
 			return result;
+		},
+		'WRAPPER',
+	);
+	libWrapper.register(
+		MODULE_ID,
+		'foundry.canvas.placeables.Token.prototype._onAnimationUpdate',
+		function (wrapped, changed, context) {
+			const result = wrapped(changed, context);
+			if (!queuedKeyboardSteps.size || context.name !== this.movementAnimationName || context.time < context.duration) return result;
+			for (const step of queuedKeyboardSteps) {
+				if (step.token !== this) continue;
+				const { x, y, elevation, level } = step.waypoint;
+				const document = this.document;
+				if (document.x !== x || document.y !== y || document.elevation !== elevation || document.level !== level) continue;
+				queuedKeyboardSteps.delete(step);
+				const vision = this.vision;
+				if (queueFogEnabled() && canvas.fog.fogExploration && vision?.active && vision.hasActiveLayer
+					&& !vision.isBlinded && !vision.isPreview) {
+					// Foundry has applied the completed pose and has yet to advance the chain.
+					const sources = createSampledVisionSources(this, 'waves.queue');
+					if (sources.length) {
+						pendingFogSamples.push({ token: this, vision, sources });
+						canvas.perception.update({ refreshVision: true });
+					}
+				}
+				break;
+			}
+			return result;
+		},
+		'WRAPPER',
+	);
+	libWrapper.register(
+		MODULE_ID,
+		'foundry.canvas.perception.FogManager.prototype.commit',
+		function (wrapped, ...args) {
+			if (!pendingFogSamples.length) return wrapped(...args);
+			const mask = canvas.visibility.vision;
+			if (!mask || !queueFogEnabled()) {
+				clearPendingFogSamples();
+				return wrapped(...args);
+			}
+			const sight = new PIXI.LegacyGraphics();
+			const light = new PIXI.LegacyGraphics();
+			try {
+				sight.blendMode = PIXI.BLEND_MODES.MAX_COLOR;
+				sight.beginFill(0xFF0000);
+				light.beginFill(0xFF0000);
+				for (const { token, vision, sources } of pendingFogSamples) {
+					if (token.destroyed || token.vision !== vision || !vision.active || !vision.hasActiveLayer
+						|| vision.isBlinded || vision.isPreview) continue;
+					for (const source of sources) {
+						if (source.radius > 0) sight.drawShape(source.shape);
+						if (source.lightRadius > 0) light.drawShape(source.light);
+					}
+				}
+				sight.endFill();
+				light.endFill();
+				// Attach the completed-step masks only while Foundry composites explored fog.
+				mask.sight.addChild(sight);
+				mask.light.mask.addChild(light);
+				return wrapped(...args);
+			} finally {
+				sight.parent?.removeChild(sight);
+				light.parent?.removeChild(light);
+				sight.destroy();
+				light.destroy();
+				clearPendingFogSamples();
+			}
 		},
 		'WRAPPER',
 	);
