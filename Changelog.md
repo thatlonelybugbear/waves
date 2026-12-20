@@ -1,3 +1,6 @@
+## 14.371.1.1
+* Fix the level picker when a token’s new elevation matches multiple scene levels.
+
 ## 14.371.1
 * Support Foundry VTT 14.371.
 * Reduce stutter when holding WASD to move a token, especially at higher animation speeds.

@@ -27,13 +27,17 @@ async function confirmTokenLevelTransition(document, movement, changes) {
 	if (!Number.isFinite(elevation)) return;
 	const levels = Array.from(document.parent?.levels ?? []).filter((level) => elevation >= level.elevation.bottom && elevation < level.elevation.top);
 	if (!levels.length || levels.some((level) => level.id === document.level)) return;
-	const options = levels.map((level) => ({ value: level.id, label: level.name }));
-	const content = levels.length === 1
-		? `<p>${game.i18n.format('WAVES.LevelTransition.Confirm', { token: document.name, level: levels[0].name })}</p>`
-		: foundry.applications.fields.createFormGroup({
+	let content;
+	if (levels.length === 1) {
+		content = `<p>${game.i18n.format('WAVES.LevelTransition.Confirm', { token: document.name, level: levels[0].name })}</p>`;
+	} else {
+		const options = levels.map((level) => ({ value: level.id, label: level.name }));
+		content = globalThis.document.createElement('div');
+		content.append(foundry.applications.fields.createFormGroup({
 			label: game.i18n.localize('WAVES.LevelTransition.Level'),
 			input: foundry.applications.fields.createSelectInput({ name: 'level', options }),
-		});
+		}));
+	}
 	const levelId = await foundry.applications.api.DialogV2.confirm({
 		window: { title: game.i18n.localize('WAVES.LevelTransition.Title') },
 		content,
